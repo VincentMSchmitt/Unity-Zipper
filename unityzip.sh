@@ -3,12 +3,13 @@
 # Unity Zip with Spinner
 # Creates a clean Unity project ZIP for sharing
 #
-# Version 4.2
-# - Smooth spinner even in verbose mode
-# - Quiet/Verbose/Normal modes
+# Version 4.4
+# - Fixed spinner for copy & zip in quiet/normal mode
+# - Normal/quiet mode now works
+# - Verbose prints actual filenames relative to project
 # ========================================================================
 
-set -e
+#set -e
 
 # --- Dependencies ---
 if du --version >/dev/null 2>&1; then
@@ -34,32 +35,30 @@ QUIET=false
 EXCLUDE_PATTERNS=()
 OUTPUT_PATH=""
 
-# --- Spinner ---
-SPINNER=("⣾" "⣽" "⣻" "⢿" "⡿" "⣟" "⣯" "⣷")
+# --- Simple Spinner ---
 hide_cursor() { tput civis; }
 show_cursor() { tput cnorm; }
 
-# Spinner runner for background tasks
-run_with_spinner() {
-    local cmd=("$@")
-    local pid
-    "${cmd[@]}" &
-    pid=$!
-    local i=0
+show_spinner() {
+    local message="$1"
+    local pid=$2
+    
     hide_cursor
+    local spin='-\|/'
+    local i=0
     while kill -0 "$pid" 2>/dev/null; do
-        printf "\r%s" "${SPINNER[i]}"
-        i=$(( (i + 1) % ${#SPINNER[@]} ))
+        i=$(( (i + 1) % 4 ))
+        printf "\r%c %s..." "${spin:$i:1}" "$message"
         sleep 0.1
     done
-    wait "$pid"
-    printf "\r"
+    printf "\r${GREEN}✓${NC} %s completed\n" "$message"
     show_cursor
 }
 
-# --- Logging helpers ---
+# --- Logging ---
 log_step() { [ "$QUIET" = false ] && echo -e "$@"; }
 log_verbose() { [ "$VERBOSE" = true ] && [ "$QUIET" = false ] && echo -e "$@"; }
+log_always() { echo -e "$@"; }  # For errors and critical info that should always show
 
 # --- File size formatting ---
 format_size() {
@@ -88,7 +87,7 @@ show_help() {
     echo -e "    ${GREEN}-o, --output${NC} <path>       Specify output directory"
     echo -e "    ${GREEN}-i, --include-meta${NC}        Include .meta files (default)"
     echo -e "        ${GREEN}--no-include-meta${NC}     Exclude .meta files"
-    echo -e "    ${GREEN}-v, --verbose${NC}             Print detailed info (files copied)"
+    echo -e "    ${GREEN}-v, --verbose${NC}             Print detailed info (files copied and zipped)"
     echo -e "    ${GREEN}-q, --quiet${NC}               Suppress all output except errors & summary"
     echo -e "    ${GREEN}-h, --help${NC}                Display this help"
     echo
@@ -122,9 +121,7 @@ while [[ $# -gt 0 ]]; do
         --no-include-meta) INCLUDE_META=false; shift ;;
         -v|--verbose) VERBOSE=true; QUIET=false; shift ;;
         -q|--quiet) QUIET=true; VERBOSE=false; shift ;;
-        *)
-            [ -z "$PROJECT_PATH" ] && PROJECT_PATH="$1" || { echo -e "${RED}❌ Unknown option: $1${NC}"; exit 1; }
-            shift ;;
+        *) [ -z "$PROJECT_PATH" ] && PROJECT_PATH="$1" || { echo -e "${RED}❌ Unknown option: $1${NC}"; exit 1; }; shift ;;
     esac
 done
 
@@ -140,7 +137,7 @@ if [ ! -d "$PROJECT_PATH/Assets" ] || [ ! -d "$PROJECT_PATH/ProjectSettings" ]; 
     [[ $REPLY =~ ^[Yy]$ ]] || { echo -e "${RED}Cancelled${NC}"; exit 1; }
 fi
 
-# --- Setup variables ---
+# --- Setup ---
 PROJECT_NAME=$(basename "$PROJECT_PATH")
 OUTPUT_DIR="${OUTPUT_PATH:-$(dirname "$PROJECT_PATH")}"
 mkdir -p "$OUTPUT_DIR" 2>/dev/null || true
@@ -152,17 +149,21 @@ STAGING_DIR="/tmp/${PROJECT_NAME}_staging_$$"
 # --- Display header ---
 clear
 hide_cursor
-echo -e "${BOLD}${CYAN}╔════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}${CYAN}║       Unity Project Zipper v4.2        ║${NC}"
-echo -e "${BOLD}${CYAN}╚════════════════════════════════════════╝${NC}"
-log_step "${BLUE}📂 Project:${NC} $PROJECT_NAME"
-log_step "${BLUE}📍 Path:${NC} $PROJECT_PATH"
-log_step "${BLUE}📦 Output:${NC} $ZIP_PATH"
-log_step "${BLUE}🗜️  Compression:${NC} Level $COMPRESSION_LEVEL"
-log_step ""
-read -p "Continue? (y/n) " -n 1 -r
-echo
-[[ $REPLY =~ ^[Yy]$ ]] || { echo -e "${RED}❌ Cancelled${NC}"; show_cursor; exit 1; }
+if [ "$QUIET" = false ]; then
+    echo -e "${BOLD}${CYAN}╔════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║       Unity Project Zipper v4.4        ║${NC}"
+    echo -e "${BOLD}${CYAN}╚════════════════════════════════════════╝${NC}"
+    log_step "${BLUE}📂 Project:${NC} $PROJECT_NAME"
+    log_step "${BLUE}📍 Path:${NC} $PROJECT_PATH"
+    log_step "${BLUE}📦 Output:${NC} $ZIP_PATH"
+    log_step "${BLUE}🗜️ Compression:${NC} Level $COMPRESSION_LEVEL"
+    log_step ""
+    
+    # Only ask for confirmation in non-quiet mode
+    read -p "Continue? (y/n) " -n 1 -r
+    echo
+    [[ $REPLY =~ ^[Yy]$ ]] || { echo -e "${RED}❌ Cancelled${NC}"; show_cursor; exit 1; }
+fi
 
 # --- Step 1: Analyze ---
 log_step "${CYAN}Analyzing project structure...${NC}"
@@ -190,76 +191,69 @@ for dir in "${DIRS[@]}"; do
     fi
     ORIGINAL_SIZE=$((ORIGINAL_SIZE + DIR_SIZE))
 done
-log_step "${GREEN}✓${NC} Total size: $(format_size $ORIGINAL_SIZE)"
+log_step "${CYAN}-> Total size: $(format_size $ORIGINAL_SIZE)"
 
 # --- Step 3: Create staging ---
 mkdir -p "$STAGING_DIR"
-log_step "${GREEN}✓${NC} -> Staging directory ready"
+log_step "${GREEN}✓${NC} Staging directory ready"
 log_verbose "Staging path: $STAGING_DIR"
 
 # --- Step 4: Copy files ---
-copy_directory() {
-    local src="$1"
-    local dest="$2"
-    local RSYNC_EXCLUDES=""
-    [ ! $INCLUDE_META ] && RSYNC_EXCLUDES="--exclude=*.meta"
-    for p in "${EXCLUDE_PATTERNS[@]}"; do RSYNC_EXCLUDES="$RSYNC_EXCLUDES --exclude=$p"; done
-
-    if [ "$VERBOSE" = true ]; then
-        rsync -av $RSYNC_EXCLUDES "$src/" "$dest/$(basename "$src")/"
-    else
-        rsync -a $RSYNC_EXCLUDES "$src/" "$dest/$(basename "$src")/" >/dev/null 2>&1
-    fi
-}
-
 for dir in "${DIRS[@]}"; do
     [ -d "$PROJECT_PATH/$dir" ] || continue
-    if [ "$VERBOSE" = true ]; then
-        # Verbose mode: no spinner, filenames are printed
-        copy_directory "$PROJECT_PATH/$dir" "$STAGING_DIR"
-    else
-        # Spinner mode for quiet/normal
-        run_with_spinner copy_directory "$PROJECT_PATH/$dir" "$STAGING_DIR"
-    fi
-    log_step "${GREEN}✓${NC} Copied $dir/"
-done
+    RSYNC_EXCLUDES=()
+    [ "$INCLUDE_META" = false ] && RSYNC_EXCLUDES+=(--exclude='*.meta')
+    for p in "${EXCLUDE_PATTERNS[@]}"; do
+        RSYNC_EXCLUDES+=(--exclude="$p")
+    done
 
-# --- Optional files ---
-for f in RuntimeActionBindings.json README README.md LICENSE LICENSE.txt; do
-    [ -f "$PROJECT_PATH/$f" ] || continue
-    cp "$PROJECT_PATH/$f" "$STAGING_DIR/" 2>/dev/null
-    log_verbose "Added file: $f"
+    if [ "$VERBOSE" = true ]; then
+        rsync -av "${RSYNC_EXCLUDES[@]}" "$PROJECT_PATH/$dir/" "$STAGING_DIR/$dir/"
+    else
+        rsync -a "${RSYNC_EXCLUDES[@]}" "$PROJECT_PATH/$dir/" "$STAGING_DIR/$dir/" >/dev/null 2>&1 &
+        pid=$!  # REMOVED 'local'
+        show_spinner "Copying $dir" "$pid"
+        wait "$pid"
+    fi
 done
 
 # --- Step 5: Create ZIP ---
+log_step "${CYAN}Creating ZIP archive...${NC}"
 if [ "$VERBOSE" = true ]; then
-    log_step "${CYAN}Creating ZIP archive...${NC}"
     (
         cd "$STAGING_DIR" || exit 1
         zip -r -$COMPRESSION_LEVEL "$ZIP_PATH" . | sed "s|^\./||"
     )
 else
-    run_with_spinner bash -c "cd '$STAGING_DIR' && zip -r -$COMPRESSION_LEVEL '$ZIP_PATH' . >/dev/null 2>&1"
+    (
+        cd "$STAGING_DIR" || exit 1
+        zip -r -q -$COMPRESSION_LEVEL "$ZIP_PATH" . >/dev/null 2>&1
+    ) &
+    pid=$!
+    show_spinner "Creating archive" "$pid"
+    wait "$pid"  # Wait for the ZIP to actually finish
 fi
 log_step "${GREEN}✓${NC} Archive created successfully"
 
 # --- Step 6: Cleanup ---
-rm -rf "$STAGING_DIR"
-log_step "${GREEN}✓${NC} -> Temporary files removed"
+rm -rf "$STAGING_DIR" 2>/dev/null || true
+log_step "${GREEN}✓${NC} Temporary files removed"
 
 # --- Step 7: Summary ---
 FINAL_SIZE=$(stat -c%s "$ZIP_PATH" 2>/dev/null || stat -f%z "$ZIP_PATH" 2>/dev/null || echo 0)
 COMPRESSION_RATIO=$([ "$FINAL_SIZE" -gt 0 ] && [ "$ORIGINAL_SIZE" -gt 0 ] && echo "scale=1; 100 - ($FINAL_SIZE * 100 / $ORIGINAL_SIZE)" | bc -l || echo "0.0")
 
 show_cursor
-echo
-echo -e "${BOLD}${GREEN}╔════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}${GREEN}║            ✅ SUCCESS!                 ║${NC}"
-echo -e "${BOLD}${GREEN}╚════════════════════════════════════════╝${NC}"
-log_step ""
-log_step "${GREEN}📦 Created:${NC} $ZIP_PATH"
-log_step "${GREEN}📊 Size:${NC} $(format_size $ORIGINAL_SIZE) → $(format_size $FINAL_SIZE)"
-log_step "${GREEN}🗜️ Compression:${NC} ${COMPRESSION_RATIO}% reduction"
+if [ "$QUIET" = false ]; then
+    echo
+    echo -e "${BOLD}${GREEN}╔════════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${GREEN}║            ✅ SUCCESS!                 ║${NC}"
+    echo -e "${BOLD}${GREEN}╚════════════════════════════════════════╝${NC}"
+    log_step ""
+    log_step "${GREEN}📦 Created:${NC} $ZIP_PATH"
+    log_step "${GREEN}📊 Size:${NC} $(format_size $ORIGINAL_SIZE) → $(format_size $FINAL_SIZE)"
+    log_step "${GREEN}🗜️ Compression:${NC} ${COMPRESSION_RATIO}% reduction"
+fi
 
 # --- Open output folder ---
 if command -v open &>/dev/null; then

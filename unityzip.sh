@@ -3,7 +3,7 @@
 # Unity Zip with Spinner
 # Creates a clean Unity project ZIP for sharing
 #
-# Version 4.4
+# Version 4.5
 # - Fixed spinner for copy & zip in quiet/normal mode
 # - Normal/quiet mode now works
 # - Verbose prints actual filenames relative to project
@@ -32,8 +32,22 @@ COMPRESSION_LEVEL=6
 INCLUDE_META=true
 VERBOSE=false
 QUIET=false
-EXCLUDE_PATTERNS=()
 OUTPUT_PATH=""
+EXCLUDE_PATTERNS=(
+    "Library/"
+    "Logs/"
+    "obj/"
+    "Build/"
+    "Builds/"
+    "Temp/"
+    "*.tmp"
+    "*.temp" 
+    "*.log"
+    "*.csproj"
+    "*.sln"
+    ".vs/"
+    ".vscode/"
+)
 
 # --- Simple Spinner ---
 hide_cursor() { tput civis; }
